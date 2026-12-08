@@ -42,7 +42,10 @@ class ModpackInstallService
 
     /** Mod files left in /mods before the new pack is placed; these are not the pack's. */
     private array $preexistingMods = [];
+    /** Root entries staged in /.modpack-keep-<id> to preserve across a full wipe (name => isDirectory). */
+    private array $stagedKeepEntries = [];
     private const EXTRACT_DIR = '.modpack-extract';
+    private const KEEP_STAGING_PREFIX = '.modpack-keep-';
     private const BUNDLE_MAX_FILE_BYTES = 1024 * 1024;
     private const BUNDLE_PART_BYTES = 64 * 1024 * 1024;
     private const BUNDLE_DOWNLOAD_CONCURRENCY = 24;
@@ -82,6 +85,8 @@ class ModpackInstallService
         }
 
         $this->fileRepo->setServer($server);
+        $this->preexistingMods = [];
+        $this->stagedKeepEntries = [];
 
         try {
             $this->ensureInstallNotDismissed($record);
@@ -124,6 +129,7 @@ class ModpackInstallService
             $record->appendLog('Installation completed successfully.');
 
         } catch (InstallCancelledException $e) {
+            $this->restoreStagedKeepEntriesBestEffort($record);
             $record->update([
                 'status' => 'failed',
                 'error_message' => $e->getMessage(),
@@ -135,6 +141,7 @@ class ModpackInstallService
             ]);
             return;
         } catch (Throwable $e) {
+            $this->restoreStagedKeepEntriesBestEffort($record);
             Log::error('[ModpackManager] Installation failed', [
                 'record' => $record->id,
                 'error'  => $e->getMessage(),
@@ -731,54 +738,60 @@ class ModpackInstallService
     {
         $record->markStepRunning('delete_files');
 
-        // ALWAYS clear launcher scripts AND loader-metadata files a previous install may have
-        // left, even when "Delete existing files" is off. A new pack ships its own, so any
-        // pre-existing one is stale. Two failure modes this prevents:
-        //   • a stale variables.txt makes a NeoForge pack (ATM10) get read as the previous Forge
-        //     pack (ATM9) and keep the wrong egg;
-        //   • a stale manifest.json / modrinth.index.json makes detectLoader() report the
-        //     PREVIOUS pack's loader — e.g. installing Forge 1.20.1 DeceasedCraft over a leftover
-        //     NeoForge 1.21.1 manifest was detected as "neoforge 21.1.221" and stayed on the
-        //     NeoForge egg. This runs BEFORE download, so the current pack's own files (extracted
-        //     afterwards) are untouched. These are tiny metadata files, never user data.
-        foreach (['start.sh', 'startserver.sh', 'run.sh', 'start.bat', 'startserver.bat', 'run.bat', 'start.ps1', 'startserver.ps1', 'run.ps1', 'variables.txt', 'user_jvm_args.txt', 'manifest.json', 'modrinth.index.json', 'unix_args.txt', 'server.jar', 'fabric-server-launch.jar', 'fabric-server-launcher.jar', 'quilt-server-launch.jar', 'installer.jar'] as $file) {
-            try {
-                $this->fileRepo->deleteFiles('/', [$file]);
-                $record->appendLog("  Cleared stale launcher/metadata file: /{$file}");
-            } catch (Throwable) {
-                // Usually absent; ignore.
-            }
+        $deleteExisting = (bool) ($options['delete_existing'] ?? false);
+        if ($deleteExisting) {
+            $this->stageKeptRootEntries($record, $options);
         }
 
-        foreach (['libraries', 'versions', '.fabric', '.fabric-installer', '.quilt', '.quilt-installer'] as $dir) {
-            try {
-                $this->fileRepo->deleteFiles('/', [$dir]);
-                $record->appendLog("  Cleared stale loader runtime: /{$dir}/");
-            } catch (Throwable) {
-            }
-        }
-
-        // Also clear stale loader installer jars (forge-/neoforge-/fabric-/quilt- *installer.jar)
-        // a previous pack left in the root — otherwise an old ATM9 forge installer can be picked
-        // up instead of this pack's (e.g. ATM10's neoforge) installer. Runs before download, so
-        // the new pack's own installer (extracted afterwards) is untouched.
-        try {
-            foreach ($this->fileRepo->getDirectory('/') as $e) {
-                $name = (string) ($e['name'] ?? '');
-                if (preg_match('/^(neoforge|forge|fabric|quilt)-.*installer\.jar$/i', $name)) {
-                    try {
-                        $this->fileRepo->deleteFiles('/', [$name]);
-                        $record->appendLog("  Cleared stale installer jar: /{$name}");
-                    } catch (Throwable) {
-                        // ignore
-                    }
+        // When egg switching is disabled and the user is NOT wiping the server, leave the
+        // existing loader runtime and launcher scripts intact since no egg reinstall will
+        // recreate them. Still clear pack manifest metadata so stale metadata isn't left behind.
+        if (!$deleteExisting && $this->isEggSwitchingDisabled()) {
+            foreach (['manifest.json', 'modrinth.index.json'] as $file) {
+                try {
+                    $this->fileRepo->deleteFiles('/', [$file]);
+                    $record->appendLog("  Cleared stale pack metadata: /{$file}");
+                } catch (Throwable) {
                 }
             }
-        } catch (Throwable) {
-            // Directory unreadable; ignore.
+            $record->appendLog('  No egg switching is enabled — preserving existing loader runtime and launcher files.');
+        } else {
+            // ALWAYS clear launcher scripts AND loader-metadata files a previous install may have
+            // left, even when "Delete existing files" is off. A new pack ships its own, so any
+            // pre-existing one is stale.
+            foreach (['start.sh', 'startserver.sh', 'run.sh', 'start.bat', 'startserver.bat', 'run.bat', 'start.ps1', 'startserver.ps1', 'run.ps1', 'variables.txt', 'user_jvm_args.txt', 'manifest.json', 'modrinth.index.json', 'unix_args.txt', 'server.jar', 'fabric-server-launch.jar', 'fabric-server-launcher.jar', 'quilt-server-launch.jar', 'installer.jar'] as $file) {
+                try {
+                    $this->fileRepo->deleteFiles('/', [$file]);
+                    $record->appendLog("  Cleared stale launcher/metadata file: /{$file}");
+                } catch (Throwable) {
+                    // Usually absent; ignore.
+                }
+            }
+
+            foreach (['libraries', 'versions', '.fabric', '.fabric-installer', '.quilt', '.quilt-installer'] as $dir) {
+                try {
+                    $this->fileRepo->deleteFiles('/', [$dir]);
+                    $record->appendLog("  Cleared stale loader runtime: /{$dir}/");
+                } catch (Throwable) {
+                }
+            }
+
+            try {
+                foreach ($this->fileRepo->getDirectory('/') as $e) {
+                    $name = (string) ($e['name'] ?? '');
+                    if (preg_match('/^(neoforge|forge|fabric|quilt)-.*installer\.jar$/i', $name)) {
+                        try {
+                            $this->fileRepo->deleteFiles('/', [$name]);
+                            $record->appendLog("  Cleared stale installer jar: /{$name}");
+                        } catch (Throwable) {
+                        }
+                    }
+                }
+            } catch (Throwable) {
+            }
         }
 
-        if (!($options['delete_existing'] ?? false)) {
+        if (!$deleteExisting) {
             $this->removePreviousPackMods($record);
             $this->preexistingMods = $this->listModFiles() ?? [];
             $record->appendLog('Skipping directory deletion ("Delete existing files" was not enabled).');
@@ -794,6 +807,185 @@ class ModpackInstallService
         $record->update(['progress' => 24]);
         $record->markStepDone('delete_files');
         $record->appendLog('Old files removed.');
+    }
+
+    private function isEggSwitchingDisabled(): bool
+    {
+        return (bool) config('modpack-manager.disable_egg_switching', false);
+    }
+
+    private function keepStagingDir(ModpackInstall $record): string
+    {
+        return self::KEEP_STAGING_PREFIX . $record->id;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function sanitizeKeepFiles(array $options): array
+    {
+        $raw = $options['keep_files'] ?? [];
+        if (!is_array($raw) || empty($raw)) {
+            return [];
+        }
+
+        $alwaysPreserved = array_map('strtolower', (array) config('modpack-manager.preserved_files', []));
+        $clean = [];
+
+        foreach ($raw as $item) {
+            if (!is_string($item)) {
+                continue;
+            }
+            $name = trim($item);
+            if (
+                $name === ''
+                || $name === '.'
+                || $name === '..'
+                || str_contains($name, '/')
+                || str_contains($name, '\\')
+                || str_contains($name, "\0")
+                || $name === self::EXTRACT_DIR
+                || $name === self::ARCHIVE_NAME
+                || str_starts_with($name, self::KEEP_STAGING_PREFIX)
+                || in_array(strtolower($name), $alwaysPreserved, true)
+            ) {
+                continue;
+            }
+            $clean[$name] = true;
+        }
+
+        return array_keys($clean);
+    }
+
+    /**
+     * Move user-selected root entries into a temporary staging directory before a
+     * full wipe so they survive both stale-file cleanup and pack extraction.
+     */
+    private function stageKeptRootEntries(ModpackInstall $record, array $options): void
+    {
+        $requested = $this->sanitizeKeepFiles($options);
+        if (empty($requested)) {
+            return;
+        }
+
+        $existing = [];
+        foreach ($this->fileRepo->getDirectory('/') as $entry) {
+            $name = (string) ($entry['name'] ?? '');
+            if ($name !== '' && $name !== '.' && $name !== '..') {
+                $existing[$name] = (bool) ($entry['directory'] ?? false);
+            }
+        }
+
+        $toStage = [];
+        foreach ($requested as $name) {
+            if (array_key_exists($name, $existing)) {
+                $toStage[$name] = $existing[$name];
+            }
+        }
+
+        if (empty($toStage)) {
+            return;
+        }
+
+        $stagingDir = $this->keepStagingDir($record);
+        try {
+            $this->fileRepo->deleteFiles('/', [$stagingDir]);
+        } catch (Throwable) {
+        }
+        $this->fileRepo->createDirectory($stagingDir, '/');
+
+        $renames = [];
+        foreach (array_keys($toStage) as $name) {
+            $renames[] = ['from' => $name, 'to' => $stagingDir . '/' . $name];
+        }
+
+        foreach (array_chunk($renames, 200) as $chunk) {
+            $this->fileRepo->renameFiles('/', $chunk);
+        }
+
+        $this->stagedKeepEntries = $toStage;
+        $labels = array_map(fn (string $n, bool $isDir) => $isDir ? "{$n}/" : $n, array_keys($toStage), array_values($toStage));
+        $record->appendLog('  Preserving selected entries across wipe: ' . implode(', ', $labels));
+    }
+
+    private function restoreStagedKeepEntries(ModpackInstall $record): bool
+    {
+        if (empty($this->stagedKeepEntries)) {
+            return false;
+        }
+
+        $stagingDir = $this->keepStagingDir($record);
+        $keptServerProperties = false;
+
+        if (!empty($this->stagedKeepEntries['mods'])) {
+            try {
+                foreach ($this->fileRepo->getDirectory('/' . $stagingDir . '/mods') as $entry) {
+                    if (!(bool) ($entry['directory'] ?? false) && ($modName = (string) ($entry['name'] ?? '')) !== '') {
+                        $this->preexistingMods[] = $modName;
+                    }
+                }
+                $this->preexistingMods = array_values(array_unique($this->preexistingMods));
+            } catch (Throwable) {
+            }
+        }
+
+        $existing = [];
+        try {
+            foreach ($this->fileRepo->getDirectory('/') as $entry) {
+                $name = (string) ($entry['name'] ?? '');
+                if ($name !== '' && $name !== '.' && $name !== '..') {
+                    $existing[$name] = (bool) ($entry['directory'] ?? false);
+                }
+            }
+        } catch (Throwable) {
+        }
+
+        $restored = [];
+        foreach ($this->stagedKeepEntries as $name => $isDir) {
+            $sourcePath = '/' . $stagingDir . '/' . $name;
+
+            if (array_key_exists($name, $existing)) {
+                if ($isDir && $existing[$name]) {
+                    $this->moveExtractedIntoRoot($sourcePath, '/' . $name);
+                } else {
+                    $this->fileRepo->deleteFiles('/', [$name]);
+                    $this->fileRepo->renameFiles('/', [['from' => ltrim($sourcePath, '/'), 'to' => $name]]);
+                }
+            } else {
+                $this->fileRepo->renameFiles('/', [['from' => ltrim($sourcePath, '/'), 'to' => $name]]);
+            }
+
+            if (strtolower($name) === 'server.properties') {
+                $keptServerProperties = true;
+            }
+            $restored[] = $isDir ? "{$name}/" : $name;
+        }
+
+        try {
+            $this->fileRepo->deleteFiles('/', [$stagingDir]);
+        } catch (Throwable) {
+        }
+
+        $this->stagedKeepEntries = [];
+        if ($restored) {
+            $record->appendLog('  Restored kept entries from before wipe: ' . implode(', ', $restored));
+        }
+
+        return $keptServerProperties;
+    }
+
+    private function restoreStagedKeepEntriesBestEffort(ModpackInstall $record): void
+    {
+        if (empty($this->stagedKeepEntries)) {
+            return;
+        }
+
+        try {
+            $this->restoreStagedKeepEntries($record);
+        } catch (Throwable $e) {
+            $stagingDir = $this->keepStagingDir($record);
+            $record->appendLog("  WARNING: could not automatically restore kept entries from /{$stagingDir}/: " . $e->getMessage());
+        }
     }
 
     /**
@@ -902,10 +1094,15 @@ class ModpackInstallService
             }
         }
 
+        $internalKeep = [];
+        if (!empty($this->stagedKeepEntries)) {
+            $internalKeep[$this->keepStagingDir($record)] = true;
+        }
+
         $deleted = 0;
         foreach ($entries as $entry) {
             $name = (string) ($entry['name'] ?? '');
-            if ($name === '' || $name === '.' || $name === '..' || isset($keep[$name])) {
+            if ($name === '' || $name === '.' || $name === '..' || isset($keep[$name]) || isset($internalKeep[$name])) {
                 continue;
             }
 
@@ -1118,6 +1315,8 @@ class ModpackInstallService
         $record->markStepRunning('restore_config');
         $record->appendLog('Restoring preserved player/admin files…');
 
+        $keptServerProperties = $this->restoreStagedKeepEntries($record);
+
         $saved = Cache::get("modpack-manager:config:{$record->id}", []);
 
         foreach ($saved as $filename => $content) {
@@ -1129,7 +1328,11 @@ class ModpackInstallService
             }
         }
 
-        $this->restoreSafeServerProperties($record, !($options['delete_world'] ?? false));
+        if ($keptServerProperties) {
+            $record->appendLog('  Kept your selected server.properties unchanged.');
+        } else {
+            $this->restoreSafeServerProperties($record, !($options['delete_world'] ?? false));
+        }
 
         $record->update(['progress' => 96]);
         $record->markStepDone('restore_config');
@@ -1555,6 +1758,22 @@ class ModpackInstallService
     {
         $record->markStepRunning('configure_loader');
         $record->appendLog('Configuring startup / mod loader…');
+
+        if ($this->isEggSwitchingDisabled()) {
+            $record->appendLog('  No egg switching is enabled in plugin settings — leaving the server egg, variables, startup command, and Docker image unchanged.');
+            try {
+                $detected = $this->detectLoader($record, $plan);
+                if (!empty($detected['loader'])) {
+                    $ver = !empty($detected['version']) ? ' ' . $detected['version'] : '';
+                    $mc = !empty($detected['mc']) ? " (Minecraft {$detected['mc']})" : '';
+                    $record->appendLog("  Pack loader metadata: {$detected['loader']}{$ver}{$mc}.");
+                }
+            } catch (Throwable) {
+            }
+            $record->markStepDone('configure_loader');
+            return;
+        }
+
         try {
             // Self-contained server packs (ServerPackCreator's start.sh, or a Forge/NeoForge
             // MDK run.sh) install AND launch their own loader. For those we just point the

@@ -59,6 +59,10 @@ return [
         'max-tick-time',
     ],
 
+    // When enabled, modpack installs leave the server's current egg, variables,
+    // startup command, and Docker image untouched (no egg switching or loader reinstall).
+    'disable_egg_switching' => filter_var(env('MODPACK_MANAGER_DISABLE_EGG_SWITCHING', false), FILTER_VALIDATE_BOOLEAN),
+
     // When enabled, the installer writes a small .modpack-manager.json file into
     // each server's own files after a successful install, and the Modpacks page
     // reads it to recover the "currently installed" pack when no database record

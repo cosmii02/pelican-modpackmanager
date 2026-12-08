@@ -501,6 +501,35 @@
     .mpm-backup-row__state { font-size:.67rem; font-weight:800; color:var(--mpm-muted); white-space:nowrap; }
     .mpm-critical { margin-top:11px; padding:9px 10px; border-radius:9px; color:#fff; background:var(--mpm-danger); font-size:.72rem; font-weight:700; line-height:1.4; }
 
+    /* wipe keep-files selector panel */
+    .mpm-keep-panel { padding:14px; border-radius:13px; border:1px solid var(--mpm-border-2); background:var(--mpm-surface-2); }
+    .mpm-keep-panel__head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    .mpm-keep-panel__title { display:flex; align-items:center; gap:8px; color:var(--mpm-text); font-size:.8rem; font-weight:800; letter-spacing:.02em; }
+    .mpm-keep-panel__title svg { width:15px; height:15px; color:var(--mpm-accent); flex-shrink:0; }
+    .mpm-keep-panel__meta { display:flex; align-items:center; gap:8px; }
+    .mpm-keep-panel__count { font-size:.69rem; font-weight:800; padding:2px 8px; border-radius:999px;
+        background:color-mix(in srgb, var(--mpm-accent) 16%, var(--mpm-surface-3)); color:var(--mpm-accent); border:1px solid color-mix(in srgb, var(--mpm-accent) 32%, transparent); }
+    .mpm-keep-panel__clear { background:none; border:0; padding:0; cursor:pointer; font-size:.7rem; font-weight:700; color:var(--mpm-muted); text-decoration:underline; text-underline-offset:2px; }
+    .mpm-keep-panel__clear:hover { color:var(--mpm-text); }
+    .mpm-keep-panel__text { margin:7px 0 0; color:var(--mpm-muted); font-size:.74rem; line-height:1.45; }
+    .mpm-keep-search { width:100%; height:36px; margin-top:10px; padding:0 11px; border-radius:9px;
+        background:var(--mpm-surface); border:1px solid var(--mpm-border-2); color:var(--mpm-text); font-size:.78rem; outline:none; transition:border-color .15s; }
+    .mpm-keep-search:focus { border-color:var(--mpm-accent); }
+    .mpm-keep-list { display:flex; flex-direction:column; gap:6px; margin-top:10px; max-height:210px; overflow-y:auto; }
+    .mpm-keep-row { display:grid; grid-template-columns:16px 16px minmax(0,1fr) auto; gap:9px; align-items:center; padding:8px 10px;
+        border-radius:9px; background:var(--mpm-surface); border:1px solid var(--mpm-border); cursor:pointer; transition:border-color .15s; }
+    .mpm-keep-row:hover { border-color:var(--mpm-border-2); }
+    .mpm-keep-row input { width:15px; height:15px; margin:0; accent-color:var(--mpm-accent); }
+    .mpm-keep-row__icon { width:15px; height:15px; color:var(--mpm-muted); flex-shrink:0; }
+    .mpm-keep-row__icon--dir { color:var(--mpm-accent); }
+    .mpm-keep-row__name { display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:ui-monospace,monospace; font-size:.75rem; font-weight:650; color:var(--mpm-text); }
+    .mpm-keep-row__meta { font-size:.67rem; font-weight:700; color:var(--mpm-muted); white-space:nowrap; }
+    .mpm-keep-warn { margin-top:10px; padding:9px 10px; border-radius:9px; color:#fcd34d; background:color-mix(in srgb,var(--mpm-warn) 10%,var(--mpm-surface));
+        border:1px solid color-mix(in srgb,var(--mpm-warn) 35%,var(--mpm-border)); font-size:.72rem; line-height:1.4; }
+    .mpm-info-note { padding:11px 13px; border-radius:12px; border:1px solid var(--mpm-border-2); background:var(--mpm-surface-2);
+        font-size:.74rem; color:var(--mpm-text-2); line-height:1.45; display:flex; align-items:flex-start; gap:9px; }
+    .mpm-info-note svg { width:16px; height:16px; color:var(--mpm-accent); flex-shrink:0; margin-top:1px; }
+
     .mpm-drawer__foot { flex-shrink:0; padding:18px 22px; border-top:1px solid var(--mpm-border); background:var(--mpm-surface); display:flex; flex-direction:column; gap:12px; }
     .mpm-drawer__actions { display:flex; gap:11px; }
     .mpm-drawer__actions .mpm-btn--primary, .mpm-drawer__actions .mpm-btn--update { flex:1; }
@@ -1211,6 +1240,13 @@
                     </span>
                 </label>
 
+                @if(config('modpack-manager.disable_egg_switching', false))
+                    <div class="mpm-info-note">
+                        <svg fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                        <span><strong>No egg switching</strong> is enabled in plugin settings. Installing will not switch this server's egg, change its variables/startup, or run an egg reinstall.</span>
+                    </div>
+                @endif
+
                 <label class="mpm-opt">
                     <input type="checkbox" x-model="$wire.deleteExisting">
                     <span class="mpm-opt__track"></span>
@@ -1219,6 +1255,63 @@
                         <span class="mpm-opt__desc">Removes old mods, configs and loader runtime before install. Defaults ON when changing modpacks and is strongly recommended, but you can turn it off. Worlds are handled separately below.</span>
                     </span>
                 </label>
+
+                <div class="mpm-keep-panel" x-show="$wire.deleteExisting" x-cloak x-data="{ keepSearch: '' }">
+                    <div class="mpm-keep-panel__head">
+                        <div class="mpm-keep-panel__title">
+                            <svg fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 19a2 2 0 01-2-2V7a2 2 0 012-2h4l2 2h4a2 2 0 012 2v1M5 19h14a2 2 0 002-2v-5a2 2 0 00-2-2H9a2 2 0 00-2 2v5a2 2 0 01-2 2z"/></svg>
+                            Keep specific files on wipe
+                        </div>
+                        @if(count($selectedKeepFiles) > 0)
+                            <div class="mpm-keep-panel__meta">
+                                <span class="mpm-keep-panel__count">{{ count($selectedKeepFiles) }} selected</span>
+                                <button type="button" class="mpm-keep-panel__clear" wire:click="clearSelectedKeepFiles">Clear</button>
+                            </div>
+                        @endif
+                    </div>
+                    <p class="mpm-keep-panel__text">Optional: select root files or folders to preserve across the wipe and restore after the new pack is assembled. World folders and always-kept files above are handled separately.</p>
+
+                    @if($wipeFilesLoading)
+                        <div class="mpm-loadbox" style="margin-top:10px;height:40px;font-size:.78rem;">
+                            <svg class="mpm-spin" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                            Loading server files…
+                        </div>
+                    @elseif(empty($wipeKeepableEntries))
+                        <p class="mpm-keep-panel__text">No additional root files or folders found on this server.</p>
+                    @else
+                        @if(count($wipeKeepableEntries) > 6)
+                            <input type="text" class="mpm-keep-search" x-model="keepSearch" placeholder="Filter root files &amp; folders…">
+                        @endif
+                        <div class="mpm-keep-list">
+                            @foreach($wipeKeepableEntries as $entry)
+                                @php
+                                    $entryName = $entry['name'];
+                                    $isDir = !empty($entry['directory']);
+                                    $bytes = (int) ($entry['size'] ?? 0);
+                                    $sizeLabel = $isDir
+                                        ? 'Folder'
+                                        : ($bytes >= 1048576
+                                            ? number_format($bytes / 1048576, 1) . ' MB'
+                                            : ($bytes >= 1024 ? number_format($bytes / 1024, 1) . ' KB' : $bytes . ' B'));
+                                @endphp
+                                <label class="mpm-keep-row"
+                                       x-show="!keepSearch.trim() || {{ \Illuminate\Support\Js::from(strtolower($entryName)) }}.includes(keepSearch.trim().toLowerCase())">
+                                    <input type="checkbox" value="{{ $entryName }}" wire:model.live="selectedKeepFiles">
+                                    @if($isDir)
+                                        <svg class="mpm-keep-row__icon mpm-keep-row__icon--dir" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+                                    @else
+                                        <svg class="mpm-keep-row__icon" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
+                                    @endif
+                                    <span class="mpm-keep-row__name" title="{{ $entryName }}{{ $isDir ? '/' : '' }}">{{ $entryName }}{{ $isDir ? '/' : '' }}</span>
+                                    <span class="mpm-keep-row__meta">{{ $sizeLabel }}</span>
+                                </label>
+                            @endforeach
+                        </div>
+                        @if($installedModpack && !$isInstalledPack && (in_array('mods', $selectedKeepFiles, true) || in_array('libraries', $selectedKeepFiles, true)))
+                            <div class="mpm-keep-warn">Keeping <code>mods/</code> or <code>libraries/</code> when switching to a different modpack can mix incompatible files with the new pack.</div>
+                        @endif
+                    @endif
+                </div>
 
                 @if($installedModpack && !$isInstalledPack)
                     <div class="mpm-danger-panel" x-show="!$wire.deleteExisting" x-cloak>
@@ -1434,6 +1527,22 @@
                     <div class="mpm-confirm__item"><span class="mpm-confirm__k">Wipe old server files</span><span class="mpm-confirm__v">{{ !empty($review['wipeFiles']) ? 'Yes' : 'No' }}</span></div>
                     <div class="mpm-confirm__item"><span class="mpm-confirm__k">Delete world</span><span class="mpm-confirm__v">{{ !empty($review['deleteWorld']) ? 'Yes' : 'No' }}</span></div>
                     <div class="mpm-confirm__item"><span class="mpm-confirm__k">Delete selected backups</span><span class="mpm-confirm__v">{{ !empty($review['deleteBackups']) ? (($review['backupCount'] ?? 0) . ' selected') : 'No' }}</span></div>
+                    @if(!empty($review['wipeFiles']) && !empty($review['keepFiles']))
+                        <div class="mpm-confirm__item" style="grid-column:1 / -1;">
+                            <span class="mpm-confirm__k">Keep across wipe ({{ count($review['keepFiles']) }})</span>
+                            <div class="mpm-targets" style="margin-top:6px;">
+                                @foreach($review['keepFiles'] as $kept)
+                                    <span class="mpm-target">{{ $kept }}</span>
+                                @endforeach
+                            </div>
+                        </div>
+                    @endif
+                    @if(!empty($review['eggSwitchingDisabled']))
+                        <div class="mpm-confirm__item" style="grid-column:1 / -1;">
+                            <span class="mpm-confirm__k">Server egg</span>
+                            <span class="mpm-confirm__v">Unchanged (No egg switching enabled)</span>
+                        </div>
+                    @endif
                 </div>
                 @if(!empty($review['wipeFiles']) || !empty($review['deleteWorld']) || !empty($review['deleteBackups']))
                     <div class="mpm-confirm__warn">This install includes destructive cleanup options. Check the summary above before continuing.</div>

@@ -55,6 +55,7 @@ class ModpackManagerPlugin implements Plugin, HasPluginSettings
             'curseforge_api_key' => config('modpack-manager.curseforge_api_key'),
             'modrinth_token'     => config('modpack-manager.modrinth_token'),
             'required_egg_tags'  => config('modpack-manager.required_egg_tags'),
+            'disable_egg_switching' => (bool) config('modpack-manager.disable_egg_switching'),
             'store_metadata'     => (bool) config('modpack-manager.store_metadata'),
             'navigation_sort'    => (int) config('modpack-manager.navigation_sort'),
             'remote_download_concurrency' => (int) config('modpack-manager.remote_download_concurrency'),
@@ -96,6 +97,15 @@ class ModpackManagerPlugin implements Plugin, HasPluginSettings
                         ->placeholder('Add a tag')
                         ->helperText('Default: minecraft. Press Enter to add each tag.')
                         ->default(fn () => config('modpack-manager.required_egg_tags')),
+                ]),
+
+            Section::make('Egg switching')
+                ->description('Control whether installing or reinstalling a modpack may switch the server\'s egg and run its loader installer.')
+                ->schema([
+                    Toggle::make('disable_egg_switching')
+                        ->label('No egg switching')
+                        ->helperText('When enabled, installs and reinstalls leave the server\'s egg, variables, startup command, and Docker image untouched and skip egg reinstalls. Off by default.')
+                        ->default(fn () => (bool) config('modpack-manager.disable_egg_switching')),
                 ]),
 
             Section::make('Installed-pack tracking')
@@ -160,6 +170,10 @@ class ModpackManagerPlugin implements Plugin, HasPluginSettings
                 fn ($t) => $t !== ''
             ));
             $values['MODPACK_MANAGER_EGG_TAGS'] = implode(',', $tags);
+        }
+
+        if (array_key_exists('disable_egg_switching', $data)) {
+            $values['MODPACK_MANAGER_DISABLE_EGG_SWITCHING'] = $data['disable_egg_switching'] ? 'true' : 'false';
         }
 
         if (array_key_exists('store_metadata', $data)) {

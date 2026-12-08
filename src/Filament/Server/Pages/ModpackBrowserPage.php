@@ -99,10 +99,14 @@ class ModpackBrowserPage extends Page
     public bool    $deleteWorld       = false;
     public bool    $deleteBackups     = false;
     public array   $selectedBackupIds = [];
+    public array   $selectedKeepFiles = [];
     #[Locked]
     public array   $availableBackups  = [];
     #[Locked]
     public array   $detectedWorlds    = [];
+    #[Locked]
+    public array   $wipeKeepableEntries = [];
+    public bool    $wipeFilesLoading  = false;
 
     // Installation progress state
     public bool   $isInstalling  = false;
@@ -613,8 +617,11 @@ class ModpackBrowserPage extends Page
         $this->deleteWorld       = false;
         $this->deleteBackups     = false;
         $this->selectedBackupIds = [];
+        $this->selectedKeepFiles = [];
         $this->availableBackups  = [];
         $this->detectedWorlds    = [];
+        $this->wipeKeepableEntries = [];
+        $this->wipeFilesLoading  = true;
         $this->showInstallConfirmation = false;
         $this->showModal         = true;
 
@@ -634,8 +641,16 @@ class ModpackBrowserPage extends Page
         $this->deleteWorld       = false;
         $this->deleteBackups     = false;
         $this->selectedBackupIds = [];
+        $this->selectedKeepFiles = [];
         $this->availableBackups  = [];
         $this->detectedWorlds    = [];
+        $this->wipeKeepableEntries = [];
+        $this->wipeFilesLoading  = false;
+    }
+
+    public function clearSelectedKeepFiles(): void
+    {
+        $this->selectedKeepFiles = [];
     }
 
     /**
@@ -749,9 +764,11 @@ class ModpackBrowserPage extends Page
             'loaders' => $loaders,
             'backup' => $this->createBackup,
             'wipeFiles' => $this->deleteExisting,
+            'keepFiles' => $this->deleteExisting ? $this->sanitizeSelectedKeepFiles() : [],
             'deleteWorld' => $this->deleteWorld,
             'deleteBackups' => $this->deleteBackups,
             'backupCount' => count($this->selectedBackupIds),
+            'eggSwitchingDisabled' => (bool) config('modpack-manager.disable_egg_switching', false),
         ];
     }
 
@@ -996,6 +1013,7 @@ class ModpackBrowserPage extends Page
         $modpackName = $this->selectedModpack['name'];
         $installOptions = [
             'delete_existing' => $this->deleteExisting,
+            'keep_files'      => $this->deleteExisting ? $this->sanitizeSelectedKeepFiles() : [],
             'create_backup'   => $this->createBackup,
             'delete_world'    => $this->deleteWorld,
             'delete_backups'  => $this->deleteBackups,
@@ -1318,30 +1336,145 @@ class ModpackBrowserPage extends Page
             : [];
 
         $this->detectedWorlds = [];
+        $this->wipeKeepableEntries = [];
 
         try {
             $repo = app(DaemonFileRepository::class);
             $repo->setServer($server);
-            $properties = (string) $repo->getContent('/server.properties', 1024 * 1024);
-            $levelName = $this->extractLevelName($properties);
 
-            if ($levelName === null) {
-                return;
+            $levelName = null;
+            try {
+                $properties = (string) $repo->getContent('/server.properties', 1024 * 1024);
+                $levelName = $this->extractLevelName($properties);
+            } catch (Throwable) {
+                $levelName = null;
             }
 
-            $candidates = [$levelName, $levelName . '_nether', $levelName . '_the_end'];
+            $worldCandidates = $levelName !== null
+                ? [$levelName, $levelName . '_nether', $levelName . '_the_end']
+                : [];
 
-            foreach ($repo->getDirectory('/') as $entry) {
+            $rootEntries = $repo->getDirectory('/');
+            $excludedWorlds = [];
+
+            foreach ($rootEntries as $entry) {
                 $name = (string) ($entry['name'] ?? '');
                 $isDirectory = (bool) ($entry['directory'] ?? false);
 
-                if ($isDirectory && in_array($name, $candidates, true)) {
+                if ($isDirectory && in_array($name, $worldCandidates, true)) {
                     $this->detectedWorlds[] = $name;
+                    $excludedWorlds[strtolower($name)] = true;
+                }
+            }
+
+            $alwaysPreserved = array_map('strtolower', (array) config('modpack-manager.preserved_files', []));
+            $nonWorldDirs = [
+                'mods', 'config', 'defaultconfigs', 'libraries', 'logs', 'plugins',
+                'versions', 'kubejs', 'resourcepacks', 'datapacks', 'shaderpacks',
+                'scripts', 'crash-reports', '.fabric', '.fabric-installer', '.quilt',
+                '.quilt-installer', 'cache', 'bundler', 'local', 'patchouli_books',
+            ];
+
+            $keepable = [];
+            foreach ($rootEntries as $entry) {
+                $name = (string) ($entry['name'] ?? '');
+                if (
+                    $name === ''
+                    || $name === '.'
+                    || $name === '..'
+                    || $name === '.modpack-extract'
+                    || $name === 'modpack-download.zip'
+                    || $name === ltrim(ModpackInstall::METADATA_FILE, '/')
+                    || str_starts_with($name, '.modpack-keep-')
+                ) {
+                    continue;
+                }
+
+                $lower = strtolower($name);
+                if (in_array($lower, $alwaysPreserved, true) || isset($excludedWorlds[$lower])) {
+                    continue;
+                }
+
+                $isDirectory = (bool) ($entry['directory'] ?? false);
+                if ($isDirectory && !in_array($lower, $nonWorldDirs, true)) {
+                    if ($this->directoryContainsLevelDat($repo, $name)) {
+                        $excludedWorlds[$lower] = true;
+                        continue;
+                    }
+                }
+
+                $keepable[] = [
+                    'name'      => $name,
+                    'directory' => $isDirectory,
+                    'size'      => (int) ($entry['size'] ?? 0),
+                ];
+            }
+
+            usort($keepable, function (array $a, array $b): int {
+                if ($a['directory'] !== $b['directory']) {
+                    return $a['directory'] ? -1 : 1;
+                }
+
+                return strnatcasecmp($a['name'], $b['name']);
+            });
+
+            $this->wipeKeepableEntries = $keepable;
+        } catch (Throwable) {
+            $this->detectedWorlds = [];
+            $this->wipeKeepableEntries = [];
+        } finally {
+            $this->wipeFilesLoading = false;
+        }
+    }
+
+    private function directoryContainsLevelDat(DaemonFileRepository $repo, string $dirName): bool
+    {
+        try {
+            foreach ($repo->getDirectory('/' . $dirName) as $child) {
+                if (($child['name'] ?? null) === 'level.dat') {
+                    return true;
                 }
             }
         } catch (Throwable) {
-            $this->detectedWorlds = [];
         }
+
+        return false;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function sanitizeSelectedKeepFiles(): array
+    {
+        $allowed = [];
+        foreach ($this->wipeKeepableEntries as $entry) {
+            if (!empty($entry['name'])) {
+                $allowed[(string) $entry['name']] = true;
+            }
+        }
+
+        $clean = [];
+        foreach ($this->selectedKeepFiles as $item) {
+            if (!is_string($item)) {
+                continue;
+            }
+            $name = trim($item);
+            if ($name === '' || (!empty($allowed) && !isset($allowed[$name]))) {
+                continue;
+            }
+            if (
+                $name === '.'
+                || $name === '..'
+                || str_contains($name, '/')
+                || str_contains($name, '\\')
+                || str_contains($name, "\0")
+            ) {
+                continue;
+            }
+            $clean[$name] = true;
+        }
+
+        return array_keys($clean);
     }
 
     private function extractLevelName(string $properties): ?string
